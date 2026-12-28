@@ -122,6 +122,15 @@ runs:
         mkdir -p "$rb_sys_dock_cache_dir"
         echo "RB_SYS_DOCK_CACHE_DIR=$rb_sys_dock_cache_dir" >> "$GITHUB_ENV"
 
+        # rb-sys-dock's mount_cargo_registry bind-mounts
+        # ${CARGO_HOME:-$HOME/.cargo}/registry into the container, but its
+        # mkdir_p("registry") is relative (rb_sys 0.9.130): the directory
+        # must already exist or docker run dies with "bind source path
+        # does not exist". A repo with a root Cargo.toml gets it from the
+        # host-side `cargo metadata` probe; a repo whose cargo workspace
+        # lives in a subdirectory (eikogram-svg) does not. Ensure it.
+        mkdir -p "${CARGO_HOME:-$HOME/.cargo}/registry"
+
     - name: Restore cache
       uses: actions/cache/restore@v5
       with:
