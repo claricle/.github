@@ -1,0 +1,140 @@
+---
+name: Release Provenance
+description: >-
+  Stage a release's built artifacts, write a SHA256SUMS manifest, generate
+  SLSA build provenance for every artifact and the manifest with
+  actions/attest-build-provenance, and stage the Sigstore provenance bundle
+  next to them.
+
+  The staged files (artifacts, manifest, bundle) are left in the staging
+  directory; claricle/.github/.github/actions/release-attach uploads them to
+  the tag's GitHub release, or the caller can upload the directory as a
+  workflow artifact.
+
+  Callers need `permissions: { id-token: write, attestations: write }` (the
+  id-token is the OIDC token exchanged for the Sigstore signing
+  certificate); release-attach additionally needs `contents: write`.
+inputs:
+  artifacts:
+    description: >-
+      Newline-separated paths or glob patterns of the built release
+      artifacts (e.g. `pkg/*.gem`). Every match is copied flat into the
+      staging directory; at least one file must match.
+    required: true
+  staging-directory:
+    description: >-
+      Dedicated directory that receives copies of the artifacts, the
+      SHA256SUMS manifest and the provenance bundle. It is recreated on
+      every run.
+    required: false
+    default: release-artifacts
+  manifest-name:
+    description: Name of the SHA-256 manifest written into the staging directory.
+    required: false
+    default: SHA256SUMS
+  bundle-name:
+    description: >-
+      Name of the Sigstore provenance bundle (the actions/attest-build-provenance
+      output) written into the staging directory.
+    required: false
+    default: provenance.sigstore.json
+outputs:
+  directory:
+    description: The staging directory, relative to the workspace.
+    value: ${{ steps.stage.outputs.directory }}
+  manifest:
+    description: Path to the SHA256SUMS manifest.
+    value: ${{ steps.stage.outputs.directory }}/${{ inputs.manifest-name }}
+  bundle:
+    description: Path to the Sigstore provenance bundle.
+    value: ${{ steps.stage.outputs.directory }}/${{ inputs.bundle-name }}
+  attestation-id:
+    description: GitHub ID of the generated attestation.
+    value: ${{ steps.attest.outputs.attestation-id }}
+  attestation-url:
+    description: URL of the generated attestation.
+    value: ${{ steps.attest.outputs.attestation-url }}
+runs:
+  using: "composite"
+  steps:
+    - name: Stage the release artifacts
+      id: stage
+      shell: bash
+      env:
+        ARTIFACTS: ${{ inputs.artifacts }}
+        STAGING: ${{ inputs.staging-directory }}
+      run: |
+        set -euo pipefail
+        if [ -z "${STAGING}" ] || [ "${STAGING}" = "/" ] || [ "${STAGING}" = "." ]; then
+          echo "::error::staging-directory must be a dedicated directory, got '${STAGING}'"
+          exit 1
+        fi
+        rm -rf -- "$STAGING"
+        mkdir -p -- "$STAGING"
+
+        count=0
+        while IFS= read -r pattern; do
+          [ -n "$pattern" ] || continue
+          while IFS= read -r path; do
+            [ -n "$path" ] || continue
+            dest="$STAGING/$(basename "$path")"
+            if [ -e "$dest" ] && [ ! "$dest" -ef "$path" ]; then
+              echo "::error::two release artifacts share the basename $(basename "$path"): $path and $dest"
+              exit 1
+            fi
+            cp -p -- "$path" "$dest"
+            count=$((count + 1))
+          done < <(compgen -G "$pattern" || true)
+        done <<< "$ARTIFACTS"
+        if [ "$count" -eq 0 ]; then
+          echo "::error::no release artifacts matched: ${ARTIFACTS}"
+          exit 1
+        fi
+        echo "directory=${STAGING}" >> "$GITHUB_OUTPUT"
+
+    - name: Write the SHA-256 manifest
+      id: manifest
+      shell: bash
+      env:
+        STAGING: ${{ steps.stage.outputs.directory }}
+        MANIFEST: ${{ inputs.manifest-name }}
+      run: |
+        set -euo pipefail
+        (
+          cd -- "$STAGING"
+          for file in *; do
+            [ -f "$file" ] || continue
+            [ "$file" = "$MANIFEST" ] && continue
+            sha256sum -- "$file"
+          done | LC_ALL=C sort -k2 > "$MANIFEST"
+        )
+        if [ ! -s "$STAGING/$MANIFEST" ]; then
+          echo "::error::$STAGING/$MANIFEST is empty"
+          exit 1
+        fi
+        echo "path=$STAGING/$MANIFEST" >> "$GITHUB_OUTPUT"
+
+    # One attestation covering every staged artifact and the manifest:
+    # the manifest is itself a subject, so verifying the manifest's
+    # provenance is the first step of verifying the release.
+    - name: Generate SLSA build provenance
+      id: attest
+      uses: actions/attest-build-provenance@v4
+      with:
+        subject-path: ${{ steps.stage.outputs.directory }}/*
+
+    - name: Stage the provenance bundle
+      id: bundle
+      shell: bash
+      env:
+        BUNDLE_PATH: ${{ steps.attest.outputs.bundle-path }}
+        STAGING: ${{ steps.stage.outputs.directory }}
+        BUNDLE: ${{ inputs.bundle-name }}
+      run: |
+        set -euo pipefail
+        if [ -z "$BUNDLE_PATH" ] || [ ! -f "$BUNDLE_PATH" ]; then
+          echo "::error::actions/attest-build-provenance produced no bundle (bundle-path: '${BUNDLE_PATH}')"
+          exit 1
+        fi
+        cp -- "$BUNDLE_PATH" "$STAGING/$BUNDLE"
+        echo "path=$STAGING/$BUNDLE" >> "$GITHUB_OUTPUT"
