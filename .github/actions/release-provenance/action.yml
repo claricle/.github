@@ -106,7 +106,8 @@ runs:
             [ -f "$file" ] || continue
             [ "$file" = "$MANIFEST" ] && continue
             sha256sum -- "$file"
-          done | LC_ALL=C sort -k2 > "$MANIFEST"
+          done | LC_ALL=C sort -k2 > "$MANIFEST.tmp"
+          mv -- "$MANIFEST.tmp" "$MANIFEST"
         )
         if [ ! -s "$STAGING/$MANIFEST" ]; then
           echo "::error::$STAGING/$MANIFEST is empty"
