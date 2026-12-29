@@ -29,202 +29,246 @@ require "open3"
 require "optparse"
 require "tmpdir"
 
-module ReleaseProvenance
-  MANIFEST = "SHA256SUMS"
-  BUNDLE = "provenance.sigstore.json"
-  DEFAULT_SIGNER_WORKFLOW = ".github/workflows/release.yml"
+MANIFEST = "SHA256SUMS"
+BUNDLE = "provenance.sigstore.json"
+DEFAULT_SIGNER_WORKFLOW = ".github/workflows/release.yml"
+DIGEST_LINE = /\A([0-9a-f]{64}) [ *](.+)\z/
 
-  class Error < StandardError; end
+class VerifyError < StandardError; end
 
-  module_function
+def main(argv)
+  $stdout.sync = true
+  $stderr.sync = true
+  options = parse_options(argv)
+  repo = options[:repo] || origin_repo
+  raise VerifyError, "cannot determine the repository; pass --repo" unless repo
 
-  def run(argv)
-    $stdout.sync = true
-    $stderr.sync = true
-    options = parse_options(argv)
-    repo = options[:repo] || origin_repo
-    raise Error, "cannot determine the GitHub repository; pass --repo OWNER/REPO" unless repo
-    tag = options[:tag] || latest_release_tag(repo)
-    puts "Verifying #{repo} release #{tag}"
+  tag = options[:tag] || latest_release_tag(repo)
+  puts "Verifying #{repo} release #{tag}"
+  run_verification(repo, tag, options)
+end
 
-    directory, cleanup = prepare_directory(options[:directory], options[:keep])
-    begin
-      download(repo, tag, directory)
-      entries = manifest_entries(directory)
-      gems = verify_manifest(directory, entries, options[:gem])
-      verify_attestations(repo, directory, entries, gems, options[:signer_workflow])
-      puts "OK: #{entries.size} artifact(s) match #{MANIFEST}; " \
-           "SLSA build provenance verified for #{MANIFEST} and " \
-           "#{gems.size} #{gems.size == 1 ? 'gem' : 'gems'}"
-    ensure
-      FileUtils.remove_entry(directory) if cleanup && !options[:keep]
-    end
+def run_verification(repo, tag, options)
+  directory, cleanup = prepare_directory(options)
+  download(repo, tag, directory)
+  entries = manifest_entries(directory)
+  gems = verify_manifest(directory, entries, options[:gem])
+  verify_attestations(repo, directory, gems, options[:signer_workflow])
+  report(entries.size, gems.size)
+ensure
+  FileUtils.remove_entry(directory) if cleanup && !options[:keep]
+end
+
+def parse_options(argv)
+  options = { keep: false }
+  rest = option_parser.parse!(argv, into: options)
+  options = options.transform_keys { |key| key.to_s.tr("-", "_").to_sym }
+  assign_tag(options, rest)
+rescue OptionParser::ParseError => e
+  raise VerifyError, e.message
+end
+
+def option_parser
+  parser = OptionParser.new
+  parser.banner = "Usage: #{$PROGRAM_NAME} [TAG] [options]\n  " \
+                  "defaults: --repo from origin, --tag latest release,\n  " \
+                  "--signer-workflow #{DEFAULT_SIGNER_WORKFLOW}"
+  add_options(parser)
+  parser
+end
+
+def add_options(parser)
+  parser.on("--repo OWNER/REPO", "GitHub repository (default: origin)")
+  parser.on("--tag TAG", "Release tag (default: latest release)")
+  parser.on("--gem FILE", "Verify only this gem file")
+  parser.on("--signer-workflow PATH", "Signer workflow path in the repo")
+  parser.on("--directory DIR", "Download into DIR, not a temporary dir")
+  parser.on("--keep", "Keep the downloaded release assets")
+end
+
+def assign_tag(options, rest)
+  return options if rest.empty?
+
+  items = rest.join(" ")
+  raise VerifyError, "unexpected argument(s): #{items}" if rest.size > 1
+
+  tag = rest.first
+  conflicting = options[:tag] && options[:tag] != tag
+  raise VerifyError, "TAG conflicts with --tag" if conflicting
+
+  options.merge(tag: tag)
+end
+
+def origin_repo
+  out, _err, status = Open3.capture3("git", "remote", "get-url", "origin")
+  return nil unless status.success?
+
+  out.strip[%r{github\.com[:/]([^/]+/[^/]+?)(?:\.git)?\z}, 1]
+rescue Errno::ENOENT
+  nil
+end
+
+def latest_release_tag(repo)
+  args = ["release", "view", "--repo", repo, "--json", "tagName",
+          "--jq", ".tagName"]
+  tag = gh(args).strip
+  raise VerifyError, "#{repo} has no GitHub release" if tag.empty?
+
+  tag
+end
+
+def prepare_directory(options)
+  return [options[:directory], false] if options[:directory]
+
+  [Dir.mktmpdir("verify-release-provenance"), !options[:keep]]
+end
+
+def download(repo, tag, directory)
+  args = ["release", "download", tag, "--repo", repo, "--dir", directory,
+          "--clobber", "--pattern", "*.gem", "--pattern", MANIFEST,
+          "--pattern", BUNDLE]
+  gh(args)
+  puts "  downloaded #{Dir.children(directory).size} asset(s) into #{directory}"
+rescue VerifyError => e
+  raise VerifyError, "release #{tag} of #{repo} lacks the expected assets " \
+                     "(*.gem, #{MANIFEST}, #{BUNDLE}): #{e.message}"
+end
+
+def manifest_entries(directory)
+  path = File.join(directory, MANIFEST)
+  raise VerifyError, "release has no #{MANIFEST}" unless File.file?(path)
+
+  entries = {}
+  File.foreach(path).with_index(1) do |line, number|
+    parse_manifest_line(entries, number, line.chomp)
   end
+  raise VerifyError, "#{MANIFEST} lists no artifacts" if entries.empty?
 
-  def parse_options(argv)
-    options = { keep: false }
-    parser = OptionParser.new do |o|
-      o.banner = "Usage: #{$PROGRAM_NAME} [TAG] [options]"
-      o.on("--repo OWNER/REPO", "GitHub repository (default: origin of the current checkout)") { |v| options[:repo] = v }
-      o.on("--tag TAG", "Release tag (default: the repository's latest GitHub release; " \
-                        "same as the positional TAG)") { |v| options[:tag] = v }
-      o.on("--gem FILE", "Verify only this gem file (default: every artifact in the release)") { |v| options[:gem] = v }
-      o.on("--signer-workflow PATH",
-           "Signing workflow, repo-relative or [host/]owner/repo/... " \
-           "(default: #{DEFAULT_SIGNER_WORKFLOW})") { |v| options[:signer_workflow] = v }
-      o.on("--directory DIR", "Download into DIR instead of a temporary directory") { |v| options[:directory] = v }
-      o.on("--keep", "Keep (or use) the download directory instead of removing it") { options[:keep] = true }
-      o.on("-h", "--help", "Show this help") do
-        puts o
-        exit 0
-      end
-    end
-    rest = parser.parse!(argv)
-    raise Error, "unexpected argument(s): #{rest.join(' ')}" if rest.size > 1
-    raise Error, "TAG given both positionally and with --tag" if rest.size == 1 && options[:tag] && rest.first != options[:tag]
+  entries
+end
 
-    options[:tag] ||= rest.first
+def parse_manifest_line(entries, number, text)
+  return if text.empty?
 
-    options
-  rescue OptionParser::ParseError => e
-    raise Error, e.message
+  match = text.match(DIGEST_LINE)
+  raise VerifyError, malformed_line(number, text) unless match
+
+  name = match[2]
+  raise VerifyError, names_path(number, name) if name.include?("/")
+  raise VerifyError, names_twice(number, name) if entries.key?(name)
+
+  entries[name] = match[1]
+end
+
+def malformed_line(number, text)
+  "#{MANIFEST}:#{number}: malformed line: #{text.inspect}"
+end
+
+def names_path(number, name)
+  "#{MANIFEST}:#{number}: entry is not a flat filename: #{name.inspect}"
+end
+
+def names_twice(number, name)
+  "#{MANIFEST}:#{number}: duplicate entry for #{name}"
+end
+
+def verify_manifest(directory, entries, selected_gem)
+  entries.each { |name, digest| verify_entry(directory, name, digest) }
+  verify_no_unlisted(directory, entries)
+  gems(entries, selected_gem)
+end
+
+def verify_entry(directory, name, expected)
+  path = File.join(directory, name)
+  raise VerifyError, "manifest lists #{name}, missing from the release" \
+    unless File.file?(path)
+
+  actual = Digest::SHA256.file(path).hexdigest
+  return if actual == expected
+
+  raise VerifyError, "SHA-256 mismatch for #{name}: manifest #{expected}, " \
+                     "artifact #{actual}"
+end
+
+def verify_no_unlisted(directory, entries)
+  present = Dir.children(directory).select do |name|
+    File.file?(File.join(directory, name))
   end
+  unexpected = present - entries.keys - [MANIFEST, BUNDLE]
+  return if unexpected.empty?
 
-  def origin_repo
-    out, _err, status = Open3.capture3("git", "remote", "get-url", "origin")
-    return nil unless status.success?
+  listed = unexpected.sort.join(", ")
+  raise VerifyError, "release carries unlisted asset(s): #{listed}"
+end
 
-    out.strip[%r{github\.com[:/]([^/]+/[^/]+?)(?:\.git)?\z}, 1]
-  rescue Errno::ENOENT
-    nil
-  end
+def gems(entries, selected_gem)
+  gems = entries.keys.select { |name| name.end_with?(".gem") }.sort
+  raise VerifyError, "#{MANIFEST} lists no gem files" if gems.empty?
+  return gems unless selected_gem
 
-  def latest_release_tag(repo)
-    out = gh("release", "view", "--repo", repo, "--json", "tagName", "--jq", ".tagName")
-    tag = out.strip
-    raise Error, "#{repo} has no GitHub release" if tag.empty?
+  select_gem(gems, selected_gem)
+end
 
-    tag
-  end
+def select_gem(gems, selected_gem)
+  name = File.basename(selected_gem)
+  return [name] if gems.include?(name)
 
-  def prepare_directory(directory, keep)
-    if directory
-      FileUtils.mkdir_p(directory)
-      [directory, false]
-    else
-      [Dir.mktmpdir("verify-release-provenance"), !keep]
-    end
-  end
+  listed = gems.join(", ")
+  raise VerifyError, "#{name} is not in #{MANIFEST} (#{listed})"
+end
 
-  def download(repo, tag, directory)
-    gh("release", "download", tag, "--repo", repo, "--dir", directory, "--clobber",
-       "--pattern", "*.gem", "--pattern", MANIFEST, "--pattern", BUNDLE)
-    puts "  downloaded #{Dir.children(directory).size} release asset(s) into #{directory}"
-  rescue Error => e
-    raise Error, "release #{tag} of #{repo} does not carry the expected assets " \
-                 "(*.gem, #{MANIFEST}, #{BUNDLE}): #{e.message}"
-  end
+def verify_attestations(repo, directory, gems, signer_workflow)
+  bundle = File.join(directory, BUNDLE)
+  raise VerifyError, "release has no #{BUNDLE}" unless File.file?(bundle)
 
-  # Parses SHA256SUMS into { filename => hex digest }; the manifest is flat
-  # (sha256sum format: "<hex>  <name>" or "<hex> *<name>").
-  def manifest_entries(directory)
-    path = File.join(directory, MANIFEST)
-    raise Error, "release has no #{MANIFEST} manifest" unless File.file?(path)
+  signer = signer_workflow(signer_workflow, repo)
+  subjects = [File.join(directory, MANIFEST)]
+  subjects += gems.map { |name| File.join(directory, name) }
+  subjects.each { |path| verify_subject(repo, bundle, signer, path) }
+  puts "  attestation: verified #{subjects.size} subject(s) " \
+       "(signer #{signer})"
+end
 
-    entries = {}
-    File.foreach(path).with_index(1) do |line, number|
-      text = line.chomp
-      next if text.empty?
+# A repository-relative workflow path (e.g. .github/workflows/release.yml,
+# or release.yml) is resolved against repo; an owner/repo/... specification
+# is used as given.
+def signer_workflow(signer, repo)
+  return "#{repo}/#{DEFAULT_SIGNER_WORKFLOW}" if signer.nil?
+  return "#{repo}/#{signer}" if relative_workflow?(signer)
 
-      match = text.match(/\A([0-9a-f]{64}) [ *](.+)\z/)
-      raise Error, "#{MANIFEST}:#{number}: malformed line: #{text.inspect}" unless match
+  signer
+end
 
-      name = match[2]
-      raise Error, "#{MANIFEST}:#{number}: entry is not a flat filename: #{name.inspect}" if name.include?("/")
+def relative_workflow?(signer)
+  signer.start_with?(".") || signer.count("/") < 2
+end
 
-      raise Error, "#{MANIFEST}:#{number}: duplicate entry for #{name}" if entries.key?(name)
+def verify_subject(repo, bundle, signer, subject)
+  args = ["attestation", "verify", subject, "--repo", repo,
+          "--bundle", bundle, "--signer-workflow", signer]
+  gh(args)
+rescue VerifyError => e
+  raise VerifyError, "attestation verification failed for " \
+                     "#{File.basename(subject)}:\n#{e.message}"
+end
 
-      entries[name] = match[1]
-    end
-    raise Error, "#{MANIFEST} lists no artifacts" if entries.empty?
+def gh(args)
+  out, err, status = Open3.capture3("gh", *args)
+  return out if status.success?
 
-    entries
-  end
+  raise VerifyError, (err.strip.empty? ? out.strip : err.strip)
+end
 
-  # Every manifest entry must be present with the recorded digest, and the
-  # download must hold nothing but the manifest, the bundle and the listed
-  # artifacts. Returns the gem files to attest (the selected one with --gem,
-  # otherwise every gem in the manifest).
-  def verify_manifest(directory, entries, selected_gem)
-    entries.each do |name, expected|
-      path = File.join(directory, name)
-      raise Error, "manifest lists #{name} but the release has no such asset" unless File.file?(path)
-
-      actual = Digest::SHA256.file(path).hexdigest
-      next if actual == expected
-
-      raise Error, "SHA-256 mismatch for #{name}: manifest #{expected}, artifact #{actual}"
-    end
-
-    present = Dir.children(directory).select { |name| File.file?(File.join(directory, name)) }
-    unexpected = present - entries.keys - [MANIFEST, BUNDLE]
-    raise Error, "release carries unlisted asset(s): #{unexpected.sort.join(', ')}" unless unexpected.empty?
-
-    gems = entries.keys.select { |name| name.end_with?(".gem") }.sort
-    raise Error, "#{MANIFEST} lists no gem files" if gems.empty?
-
-    return gems unless selected_gem
-
-    name = File.basename(selected_gem)
-    raise Error, "#{name} is not in #{MANIFEST} (#{gems.join(', ')})" unless entries.key?(name)
-
-    [name]
-  end
-
-  def verify_attestations(repo, directory, entries, gems, signer_workflow)
-    bundle = File.join(directory, BUNDLE)
-    raise Error, "release has no #{BUNDLE} provenance bundle" unless File.file?(bundle)
-
-    signer = signer_workflow(signer_workflow, repo)
-    subjects = [File.join(directory, MANIFEST)] + gems.map { |name| File.join(directory, name) }
-    subjects.each do |subject|
-      verify_subject(repo, bundle, signer, subject)
-    end
-    puts "  attestation: verified #{subjects.size} subject(s) (signer #{signer})"
-  end
-
-  def verify_subject(repo, bundle, signer, subject)
-    out, err, status = Open3.capture3(
-      "gh", "attestation", "verify", subject,
-      "--repo", repo, "--bundle", bundle, "--signer-workflow", signer,
-    )
-    return if status.success?
-
-    raise Error, "attestation verification failed for #{File.basename(subject)}:\n#{err}#{out}"
-  end
-
-  # A repository-relative workflow path (e.g. .github/workflows/release.yml,
-  # or release.yml) is resolved against repo; an owner/repo/... specification
-  # is used as given.
-  def signer_workflow(signer, repo)
-    return "#{repo}/#{DEFAULT_SIGNER_WORKFLOW}" if signer.nil?
-    return "#{repo}/#{signer}" if signer.start_with?(".") || signer.count("/") < 2
-
-    signer
-  end
-
-  def gh(*args)
-    out, err, status = Open3.capture3("gh", *args)
-    raise Error, "#{err.strip.empty? ? out.strip : err.strip}" unless status.success?
-
-    out
-  end
+def report(artifacts, gem_count)
+  noun = gem_count == 1 ? "gem" : "gems"
+  puts "OK: #{artifacts} artifact(s) match #{MANIFEST}; SLSA build " \
+       "provenance verified for #{MANIFEST} and #{gem_count} #{noun}"
 end
 
 if $PROGRAM_NAME == __FILE__
   begin
-    ReleaseProvenance.run(ARGV)
-  rescue ReleaseProvenance::Error => e
+    main(ARGV)
+  rescue VerifyError => e
     warn "error: #{e.message}"
     exit 1
   end
