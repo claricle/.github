@@ -6,13 +6,14 @@
 #
 # Verifies a published release end to end, from the release itself:
 #   1. downloads the tag's GitHub release assets (the gem files, the
-#      SHA256SUMS manifest and the provenance.sigstore.json bundle),
+#      CycloneDX SBOM, the SHA256SUMS manifest and the
+#      provenance.sigstore.json bundle),
 #   2. checks every manifest entry against its SHA-256 digest, and that the
 #      downloaded set matches the manifest exactly,
 #   3. verifies the SLSA build provenance carried by the release for the
-#      manifest and each gem with `gh attestation verify` against the
-#      release's own bundle, pinning the signer workflow to the repository's
-#      release workflow.
+#      manifest, the SBOM and each gem with `gh attestation verify` against
+#      the release's own bundle, pinning the signer workflow to the
+#      repository's release workflow.
 #
 # Defaults: --repo is derived from the checkout's origin remote; --tag is the
 # repository's latest GitHub release; --signer-workflow is
@@ -30,6 +31,7 @@ require "optparse"
 require "tmpdir"
 
 MANIFEST = "SHA256SUMS"
+SBOM = "sbom.cdx.json"
 BUNDLE = "provenance.sigstore.json"
 DEFAULT_SIGNER_WORKFLOW = ".github/workflows/release.yml"
 DIGEST_LINE = /\A([0-9a-f]{64}) [ *](.+)\z/
@@ -53,8 +55,8 @@ def run_verification(repo, tag, options)
   download(repo, tag, directory)
   entries = manifest_entries(directory)
   gems = verify_manifest(directory, entries, options[:gem])
-  verify_attestations(repo, directory, gems, options[:signer_workflow])
-  report(entries.size, gems.size)
+  verify_attestations(repo, directory, entries, gems, options[:signer_workflow])
+  report(entries.size, gems.size, entries.key?(SBOM))
 ensure
   FileUtils.remove_entry(directory) if cleanup && !options[:keep]
 end
@@ -125,13 +127,13 @@ end
 
 def download(repo, tag, directory)
   args = ["release", "download", tag, "--repo", repo, "--dir", directory,
-          "--clobber", "--pattern", "*.gem", "--pattern", MANIFEST,
-          "--pattern", BUNDLE]
+          "--clobber", "--pattern", "*.gem", "--pattern", SBOM,
+          "--pattern", MANIFEST, "--pattern", BUNDLE]
   gh(args)
   puts "  downloaded #{Dir.children(directory).size} asset(s) into #{directory}"
 rescue VerifyError => e
   raise VerifyError, "release #{tag} of #{repo} lacks the expected assets " \
-                     "(*.gem, #{MANIFEST}, #{BUNDLE}): #{e.message}"
+                     "(*.gem, #{SBOM}, #{MANIFEST}, #{BUNDLE}): #{e.message}"
 end
 
 def manifest_entries(directory)
@@ -217,12 +219,13 @@ def select_gem(gems, selected_gem)
   raise VerifyError, "#{name} is not in #{MANIFEST} (#{listed})"
 end
 
-def verify_attestations(repo, directory, gems, signer_workflow)
+def verify_attestations(repo, directory, entries, gems, signer_workflow)
   bundle = File.join(directory, BUNDLE)
   raise VerifyError, "release has no #{BUNDLE}" unless File.file?(bundle)
 
   signer = signer_workflow(signer_workflow, repo)
   subjects = [File.join(directory, MANIFEST)]
+  subjects << File.join(directory, SBOM) if entries.key?(SBOM)
   subjects += gems.map { |name| File.join(directory, name) }
   subjects.each { |path| verify_subject(repo, bundle, signer, path) }
   puts "  attestation: verified #{subjects.size} subject(s) " \
@@ -259,10 +262,12 @@ def gh(args)
   raise VerifyError, (err.strip.empty? ? out.strip : err.strip)
 end
 
-def report(artifacts, gem_count)
+def report(artifacts, gem_count, sbom)
   noun = gem_count == 1 ? "gem" : "gems"
+  attested = [MANIFEST]
+  attested << SBOM if sbom
   puts "OK: #{artifacts} artifact(s) match #{MANIFEST}; SLSA build " \
-       "provenance verified for #{MANIFEST} and #{gem_count} #{noun}"
+       "provenance verified for #{attested.join(', ')} and #{gem_count} #{noun}"
 end
 
 if $PROGRAM_NAME == __FILE__

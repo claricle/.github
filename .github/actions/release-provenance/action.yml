@@ -1,15 +1,17 @@
 ---
 name: Release Provenance
 description: >-
-  Stage a release's built artifacts, write a SHA256SUMS manifest, generate
-  SLSA build provenance for every artifact and the manifest with
+  Stage a release's built artifacts, generate a deterministic CycloneDX 1.5
+  JSON SBOM of the staged files with standard-library python3 (no network),
+  write a SHA256SUMS manifest covering the artifacts and the SBOM, generate
+  SLSA build provenance for every staged file and the manifest with
   actions/attest-build-provenance, and stage the Sigstore provenance bundle
   next to them.
 
-  The staged files (artifacts, manifest, bundle) are left in the staging
-  directory; claricle/.github/.github/actions/release-attach uploads them to
-  the tag's GitHub release, or the caller can upload the directory as a
-  workflow artifact.
+  The staged files (artifacts, SBOM, manifest, bundle) are left in the
+  staging directory; claricle/.github/.github/actions/release-attach uploads
+  them to the tag's GitHub release, or the caller can upload the directory
+  as a workflow artifact.
 
   Callers need `permissions: { id-token: write, attestations: write }` (the
   id-token is the OIDC token exchanged for the Sigstore signing
@@ -24,14 +26,22 @@ inputs:
   staging-directory:
     description: >-
       Dedicated directory that receives copies of the artifacts, the
-      SHA256SUMS manifest and the provenance bundle. It is recreated on
-      every run.
+      CycloneDX SBOM, the SHA256SUMS manifest and the provenance bundle. It
+      is recreated on every run.
     required: false
     default: release-artifacts
   manifest-name:
     description: Name of the SHA-256 manifest written into the staging directory.
     required: false
     default: SHA256SUMS
+  sbom-name:
+    description: >-
+      Name of the deterministic CycloneDX 1.5 JSON SBOM written into the
+      staging directory. Must be a flat, non-hidden filename that differs
+      from manifest-name and bundle-name and does not collide with a staged
+      artifact's basename.
+    required: false
+    default: sbom.cdx.json
   bundle-name:
     description: >-
       Name of the Sigstore provenance bundle (the actions/attest-build-provenance
@@ -45,6 +55,9 @@ outputs:
   manifest:
     description: Path to the SHA256SUMS manifest.
     value: ${{ steps.stage.outputs.directory }}/${{ inputs.manifest-name }}
+  sbom:
+    description: Path to the CycloneDX 1.5 JSON SBOM.
+    value: ${{ steps.stage.outputs.directory }}/${{ inputs.sbom-name }}
   bundle:
     description: Path to the Sigstore provenance bundle.
     value: ${{ steps.stage.outputs.directory }}/${{ inputs.bundle-name }}
@@ -92,6 +105,49 @@ runs:
         fi
         echo "directory=${STAGING}" >> "$GITHUB_OUTPUT"
 
+    # Deterministic CycloneDX 1.5 SBOM written before the manifest so the
+    # SBOM is listed in SHA256SUMS and covered by the attestation below.
+    - name: Generate the CycloneDX SBOM
+      id: sbom
+      shell: bash
+      env:
+        STAGING: ${{ steps.stage.outputs.directory }}
+        SBOM_NAME: ${{ inputs.sbom-name }}
+        MANIFEST_NAME: ${{ inputs.manifest-name }}
+        BUNDLE_NAME: ${{ inputs.bundle-name }}
+        GENERATOR: ${{ github.action_path }}/generate_sbom.py
+        REPOSITORY: ${{ github.repository }}
+        REF_NAME: ${{ github.ref_name }}
+        SHA: ${{ github.sha }}
+        ACTION_REF: ${{ github.action_ref }}
+      run: |
+        set -euo pipefail
+        case "$SBOM_NAME" in
+          ""|.*|*/*)
+            echo "::error::sbom-name must be a flat, non-hidden filename, got '${SBOM_NAME}'"
+            exit 1
+            ;;
+        esac
+        if [ "$SBOM_NAME" = "$MANIFEST_NAME" ] || [ "$SBOM_NAME" = "$BUNDLE_NAME" ]; then
+          echo "::error::sbom-name '${SBOM_NAME}' must differ from manifest-name and bundle-name"
+          exit 1
+        fi
+        if [ -e "$STAGING/$SBOM_NAME" ]; then
+          echo "::error::$STAGING/$SBOM_NAME already exists; a release artifact collides with sbom-name"
+          exit 1
+        fi
+        python3 -I -- "$GENERATOR" \
+          --staging "$STAGING" \
+          --output "$STAGING/$SBOM_NAME" \
+          --repository "$REPOSITORY" \
+          --version "${REF_NAME:-$SHA}" \
+          --tool-version "$ACTION_REF"
+        if [ ! -s "$STAGING/$SBOM_NAME" ]; then
+          echo "::error::$STAGING/$SBOM_NAME is empty"
+          exit 1
+        fi
+        echo "path=$STAGING/$SBOM_NAME" >> "$GITHUB_OUTPUT"
+
     - name: Write the SHA-256 manifest
       id: manifest
       shell: bash
@@ -115,9 +171,9 @@ runs:
         fi
         echo "path=$STAGING/$MANIFEST" >> "$GITHUB_OUTPUT"
 
-    # One attestation covering every staged artifact and the manifest:
-    # the manifest is itself a subject, so verifying the manifest's
-    # provenance is the first step of verifying the release.
+    # One attestation covering every staged file (artifacts and SBOM) and
+    # the manifest: the manifest is itself a subject, so verifying the
+    # manifest's provenance is the first step of verifying the release.
     - name: Generate SLSA build provenance
       id: attest
       uses: actions/attest-build-provenance@v4

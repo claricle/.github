@@ -6,14 +6,16 @@ description: >-
   `directory` as release assets, replacing same-named assets in place.
 
   Pairs with claricle/.github/.github/actions/release-provenance, whose
-  staging directory holds the released artifacts, SHA256SUMS and
-  provenance.sigstore.json. Callers need `permissions: { contents: write }`.
+  staging directory holds the released artifacts, sbom.cdx.json, SHA256SUMS
+  and provenance.sigstore.json. Callers need `permissions: { contents: write }`.
 inputs:
   tag:
     description: Release tag, e.g. `v0.2.2`.
     required: true
   directory:
-    description: Directory holding the release assets (artifacts, manifest, provenance bundle).
+    description: >-
+      Directory holding the release assets (artifacts, SBOM, manifest,
+      provenance bundle).
     required: true
   commit:
     description: >-
